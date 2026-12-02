@@ -47,7 +47,9 @@ An event classified as `incidental` **does not re-activate the load**, demonstra
 2. **Confidence filter:** If the winning class softmax score is $< \text{ACT\_THRESHOLD}$ (0.50), the window is treated as `idle`.
 3. **Inactivity timeout:** If no activity is detected for $\Delta t > \text{IDLE\_TIMEOUT\_MS}$ (12 s in the demo firmware for easy testing; typically 5–15 minutes in production), the load is switched to `POWER: OFF`.
 4. **Sniffing hysteresis:** When load is OFF, the system requires 3 consecutive quiet windows (`SNIFF_FALLBACK_WIN = 3`) before returning to low-power sniffing, preventing state chattering during natural typing pauses.
-5. **Visual feedback:** Green LED on when the load is active; red LED on when power is cut.
+5. **Visual feedback & Load Simulation:** On the Arduino Nano 33 BLE Sense prototype, the simulated external workstation load (modeled as $50.0\,\text{W}$) is represented visually by the onboard RGB LED using active-low polarity (`LOW = ON`, `HIGH = OFF`):
+   - **Green LED (`LEDG = LOW`):** Simulated desk load active ($50.0\,\text{W}\text{ ON}$, user present and working).
+   - **Red LED (`LEDR = LOW`):** Simulated desk load deactivated ($0.0\,\text{W}\text{ OFF}$, powered down after inactivity timeout).
 
 ---
 
@@ -59,18 +61,18 @@ Each window of 119 samples (~1 s at 119 Hz) is analyzed across 4 channels:
 - Z-axis acceleration: $a_Z$
 - Magnitude: $\text{mag} = \sqrt{a_X^2 + a_Y^2 + a_Z^2}$
 
-For each of the 4 channels, **8 window statistics** are extracted:
-1. **Mean** ($\mu$)
+To ensure **tilt and placement invariance** across desks, the per-window DC mean is subtracted from every channel ($x_{\text{ac}} = x - \bar{x}$) before feature extraction. For each of the 4 channels, **8 window statistics** are computed on the centered dynamic signal:
+1. **DC offset** (zeroed to `0.0` to prevent gravity/tilt shortcuts)
 2. **Standard deviation** ($\sigma$)
-3. **RMS** ($\sqrt{\frac{1}{N}\sum x^2}$)
-4. **Minimum** ($\min(x)$)
-5. **Maximum** ($\max(x)$)
-6. **Range** ($\max(x) - \min(x)$)
-7. **Mean absolute value** ($\frac{1}{N}\sum |x|$)
-8. **Zero-Crossing Rate (ZCR):** rate of zero crossings on the mean-removed signal.
+3. **Dynamic AC RMS** ($\sqrt{\frac{1}{N}\sum x_{\text{ac}}^2} = \sigma$)
+4. **Minimum** ($\min(x_{\text{ac}})$)
+5. **Maximum** ($\max(x_{\text{ac}})$)
+6. **Range** ($\max(x_{\text{ac}}) - \min(x_{\text{ac}})$)
+7. **Mean absolute value** ($\frac{1}{N}\sum |x_{\text{ac}}|$)
+8. **Zero-Crossing Rate (ZCR):** rate of zero crossings on $x_{\text{ac}}$.
 
-One domain-specific feature is added on the magnitude channel:
-- **Temporal Burstiness:** standard deviation of RMS values computed over ~10 non-overlapping sub-windows of 12 samples each (~100 ms). Separates the intermittent impacts of typing from the continuous friction of writing.
+One domain-specific feature is added on the centered magnitude channel ($\text{mag}_{\text{ac}}$):
+- **Temporal Burstiness:** standard deviation of AC RMS values computed over ~10 non-overlapping sub-windows of 12 samples each (~100 ms). Separates the intermittent impacts of typing from the continuous friction of writing.
 
 $$\text{Total Features} = 8 \times 4 + 1 = 33 \text{ features}$$
 
@@ -83,22 +85,25 @@ $$\text{Total Features} = 8 \times 4 + 1 = 33 \text{ features}$$
 
 - **Architecture:** Multilayer Perceptron (**MLP**):  
   $\text{Input (33)} \longrightarrow \text{Dense (12, ReLU)} \longrightarrow \text{Dense (6, ReLU)} \longrightarrow \text{Dense (5, Softmax)}$
-- **Total parameters:** 521 float weights (~2 KB of Flash memory).
+- **Total parameters:** 521 float weights (~2 KB of Flash memory: 498 weights + 23 biases).
+- **Computational complexity:** **3,196 FLOPs** per inference window ($2,200\text{ FLOPs}$ for 33-feature extraction $+ 498\text{ MACs} \times 2 = 996\text{ FLOPs}$ for neural inference).
+- **Inference latency:** $\approx 89.9\,\mu\text{s}$ analytical FPU MAC estimate ($203\text{--}231\,\mu\text{s}$ measured on-device including softmax `expf()` and `micros()` overhead on Cortex-M4F @ 64 MHz).
 - **Inference engine:** Hand-coded C++ dense-matrix implementation in `inference.cpp` with Z-Score normalization `features_normalize()` and numerically stable softmax, avoiding the overhead and runtime arena of external libraries.
+- **Model deployment policy:** `#define USE_FINETUNED_MODEL` is disabled by default in `config.h`, compiling the pre-trained tilt-invariant base model (`model.h`) trained on the primary university workbench dataset (`dataset_levico/`, 194 audited windows). For deployment on secondary surfaces with different acoustic damping (e.g., cross-desk adaptation to `dataset/`), `USE_FINETUNED_MODEL` enables the calibrated `model_finetuned.h`. Confidence acceptance threshold is set to `ACT_THRESHOLD = 0.50f`.
 
 ---
 
 ## 5. Low-Power Strategy & Energy Accounting
 
-1. **Dual-Regime Duty-Cycled Sniffing (4 Hz):** When the desk is silent and load is `POWER: OFF`, the MCU sleeps in System ON Idle, waking only once every 250 ms (`SNIFF_INTERVAL_MS = 250`) to perform a single fast I²C sample read ($< 0.2\text{ ms}$). CPU active duty cycle drops below $0.1\%$. If sample acceleration delta $\ge \text{WAKE\_DELTA\_G}$ ($0.0060\,g$), the board transitions immediately to active sensing.
-2. **Calibrated Noise Gate:** Once active, the standard deviation of the magnitude (effective vibration without gravity) is checked quickly. If $\text{RMS} < \text{GATE\_RMS}$ ($0.0015\,g$), the board skips inference and sleeps via `power_sleep()`, filtering baseline stationary noise ($< 0.0012\,g$) while letting light typing vibrations ($> 0.0017\,g$) reach the classifier.
+1. **Dual-Regime Duty-Cycled Sniffing (4 Hz):** When the desk is silent and load is `POWER: OFF`, the MCU sleeps in System ON Idle, waking only once every 250 ms (`SNIFF_INTERVAL_MS = 250`) to perform a single fast I²C sample read ($< 0.2\text{ ms}$). CPU active duty cycle drops below $0.1\%$. `sensors_read_single_delta()` polls `STATUS_REG` (`0x17`) and reads 6 raw accelerometer bytes directly over `Wire1` (`0x6B`, register `0x28` with `BDU = 1` in `CTRL_REG8 = 0x44`) to compute the **3D Euclidean acceleration delta** $\sqrt{(a_X - a_{X,\text{prev}})^2 + (a_Y - a_{Y,\text{prev}})^2 + (a_Z - a_{Z,\text{prev}})^2}$; if $\ge \text{WAKE\_DELTA\_G}$ ($0.0060\,g$), a same-ODR re-read rejects any mid-read register split, and jumps $\ge 0.0220\,g$ (`SPIKE_CONFIRM_G`) require persistence at `ODR+1` or `ODR+2` before waking active sensing. Computing the 3D vector delta instead of scalar magnitude difference detects horizontal shear from pen writing just as reliably as vertical impacts.
+2. **3D AC RMS Noise Gate:** Once active, `sensors_acquire_window()` discards any stale `XLDA = 1` sample to lock onto a rising ODR edge (re-reading within the same ODR slot on sample $0$ or axis jumps $\ge 180\text{ LSB}$). `features_window_rms()` then computes the total 3D dynamic RMS $\sqrt{\sigma_x^2 + \sigma_y^2 + \sigma_z^2}$ using two-pass variance. Unlike scalar magnitude RMS (where $1\,g$ vertical gravity suppresses horizontal $a_X, a_Y$ vibrations), 3D AC RMS preserves horizontal pen friction. If $\text{RMS}_{3\text{D}} < \text{GATE\_RMS}$ ($0.0017\,g$), the board skips inference and sleeps via `power_sleep()`, filtering stationary noise while letting subtle writing vibrations reach the classifier.
 3. **Anti-Chattering Hysteresis:** If the load is cut, the board remains in continuous active sensing for 3 consecutive quiet windows (`SNIFF_FALLBACK_WIN = 3`) before falling back to sniffing, ensuring natural pauses between keystrokes do not reset activity tracking.
-4. **Duty cycling:** Microsecond-by-microsecond tracking with `micros()` of active, sleep, and sniffing states.
+4. **Duty cycling:** Monotonic 64-bit `micros64()` tracking of active, sleep, sniffing, and load states, preventing 32-bit `micros()` rollover after $71.58\text{ minutes}$.
 5. **Energy model (est):**
    - USB voltage: $V_{\text{BUS}} = 5.2\,\text{V}$ (measured with a USB meter, as in `EnergyAwarePath`)
    - Active current: $I_{\text{ACTIVE}} = 32.0\,\text{mA}$
    - Light sleep current: $I_{\text{SLEEP}} = 300\,\mu\text{A}$
-   - Estimated load power: $P_{\text{LOAD}} = 50\,\text{W}$ (monitor, LED lamp, peripherals)
+   - **Simulated external workstation load:** $P_{\text{LOAD}} = 50.0\,\text{W}$ (`LOAD_WATTS = 50.0f`). Represents an ideal/typical desk workstation load (external monitor ~35 W + LED task lamp ~15 W) used in the energy-saving estimation model. On the physical Arduino Nano 33 BLE Sense prototype, this load state is directly mapped to the onboard active-low RGB LED: Green = 50.0 W ON, Red = 0.0 W OFF.
    - Energy saved on the load: $E_{\text{SAVED}} = P_{\text{LOAD}} \times t_{\text{OFF}}$ (tagged with `(est)`).
 
 ---
@@ -114,14 +119,15 @@ SmartDeskPower/
 ├── train.py                              # Offline Python script for training and model.h export
 ├── finetune.py                           # Fast cross-desk fine-tuning script (~2 min calibration)
 ├── SmartDeskPower_Training.ipynb         # Google Colab notebook for training, baselines, and plots
-├── dataset/                              # Directory containing CSVs for the 5 classes
+├── dataset_levico/                       # Primary default dataset (university bench, 194 windows)
+├── dataset/                              # Secondary dataset (cross-desk transfer target, 200 windows)
 └── SmartDeskPower_Pedrini_Bellini/       # Compilable Arduino sketch
     ├── SmartDeskPower_Pedrini_Bellini.ino # Setup, FSM, loop, and serial interface
     ├── config.h                          # Time constants, thresholds, and power model
-    ├── sensors.h / sensors.cpp           # LSM9DS1 accelerometer sample acquisition
+    ├── sensors.h / sensors.cpp           # Direct Wire1 LSM9DS1 driver, BDU=1, XLDA sync, and 119 Hz acquisition
     ├── features.h / features.cpp         # 33-feature extraction and Z-score normalization
     ├── inference.h / inference.cpp       # Hand-coded float MLP forward pass
-    ├── power.h / power.cpp               # Active/sleep time tracking and energy (est)
+    ├── power.h / power.cpp               # 64-bit micros64() duty-cycle, latency, and energy accounting (est)
     ├── active_model.h                    # Model selector (switches base vs. fine-tuned)
     ├── model.h                           # Reference pre-trained weights (always kept intact)
     └── model_finetuned.h                 # Calibrated weights generated by finetune.py
@@ -133,8 +139,8 @@ SmartDeskPower/
 
 - **`r` (Record):** Waits 1 second of pre-delay to allow the motion to start, acquires 1 window (119 samples), and transmits it over serial formatted as CSV between `START` and `END` markers.
 - **`c` (Classify Single):** Acquires a single window, checks the `GATE_RMS` threshold, extracts features, runs inference, records latency, and prints the winning class and softmax scores for all 5 classes.
-- **`m` (Monitor Continuous):** Toggles the autonomous operating mode. Cyclically acquires, applies the gate logic, runs inference, drives the state machine and power LED, and prints `POWER: ON` and `POWER: OFF` transitions.
-- **`s` (Summary):** Prints the energy and time report for the session (active/sleep time, duty cycle, estimated board energy, load ON/OFF time, estimated energy saved on the load, and inference latency).
+- **`m` (Monitor Continuous):** Toggles the autonomous operating mode. On start, resets session power counters (`power_init()`), prints IMU register/diagnostic status (`sensors_print_diag()`), and sets `LOAD: ON` with a fresh 12 s inactivity window. Cyclically acquires, applies the gate logic, runs inference, refreshes the inactivity timestamp after window completion, drives the state machine and power LED, and prints `POWER: ON` and `POWER: OFF` transitions.
+- **`s` (Summary):** Prints the energy and time report for the session (active/sleep time, duty cycle, estimated board energy, `Last Inference` latency, load ON/OFF time, estimated energy saved on the load) plus runtime IMU register state and suppressed-tear/glitch counters.
 - **`q` (Quit):** Stops monitor mode.
 
 ---
@@ -167,3 +173,15 @@ Open and run `SmartDeskPower_Training.ipynb` in Google Colab (or locally via `py
 6. **Key moment — Incidental bump rejection:** stop and give the desk a sharp knock. The system classifies the window as `incidental`. The load **does not re-activate** (and the count toward activation does not reset).
 7. After inactivity, `POWER: OFF` fires.
 8. Send `s` to view the energy report and inference latency.
+
+---
+
+## 9. On-Device Validation & Driver Hardening
+
+Initial empty-room tests on the Levico desk exposed isolated $\pm 0.03125\,g$ ($\pm 256\text{ LSB}$) spikes because resting $a_Z \approx 0.9691\,g$ ($\text{0x1F03}$) sits across the $\text{0x1EFF} \leftrightarrow \text{0x1F00}$ byte-carry boundary while `Arduino_LSM9DS1` (`1.1.1`) leaves `CTRL_REG8 = 0x05` (`BDU = 0`), sends `0x80 | 0x28` to `0x6B`, masks `-1` I²C errors as valid reads, and reads at arbitrary phase relative to the $119\text{ Hz}$ ODR tick.
+
+Replacing `Arduino_LSM9DS1` accelerometer reads with direct `Wire1` access in `sensors.cpp` (`read_accel_raw()` on `0x28`, `accel_data_ready()` on `STATUS_REG` `0x17`, `CTRL_REG8 = 0x44` with `BDU = 1` and `IF_ADD_INC = 1`, `FIFO_CTRL = 0x00`, `XLDA` $0 \rightarrow 1$ edge sync, same-ODR verification, and 1–2 ODR confirmation for `>= 0.0220 g` sniffing jumps), plus `micros64()` and post-capture timeout refresh, eliminated the artifact on-device:
+
+- **Compiled footprint (`arduino:mbed_nano:nano33ble`):** `108,264 B` (`11%`) Flash, `47,664 B` (`18%`) global SRAM.
+- **405.8 s bench validation (`231.5 s` in 4 Hz sniffing):** `CTRL_REG8=0x44 (BDU=1, INC=1)`, `CTRL_REG6_XL=0x70`, `FIFO_CTRL=0x00`; diagnostic counters stayed at `sniff_tears=0`, `sniff_glitches=0`, `win_fixes=0`.
+- **Empty-room & active transition behavior:** `0` phantom `~0.031 g` wakes and `0` `rms=0.0030 g` false `typing` windows across $\sim 2\text{ min } 46\text{ s}$ unattended, `incidental` bumps rejected, clean re-activation on `handling`/`writing`, `12.45 s` `POWER: OFF` timeout, and `0.21 ms` (`207 us`) inference latency.

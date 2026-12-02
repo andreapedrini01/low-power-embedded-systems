@@ -37,6 +37,8 @@ void setup() {
     delay(10);
   }
 
+  // Onboard RGB LED on Arduino Nano 33 BLE Sense has active-low polarity (LOW = ON, HIGH = OFF).
+  // Initial state: all RGB channels OFF (HIGH).
   pinMode(LEDR, OUTPUT);
   pinMode(LEDG, OUTPUT);
   pinMode(LEDB, OUTPUT);
@@ -90,17 +92,29 @@ void loop() {
       case 'm':
         monitoring = !monitoring;
         sniffing = true;
+        sensors_sniff_reset();
         quiet_windows = 0;
         consecutive_activity = 0;
+        if (monitoring) {
+          power_init();
+          power_mark_active_begin();
+          set_load_power(true);
+          last_activity_ms = millis();
+        }
         Serial.print("Monitor mode: ");
         Serial.println(monitoring ? "STARTED (Duty-Cycled Sniffing @ 4 Hz)" : "STOPPED");
+        if (monitoring) {
+          sensors_print_diag();
+        }
         break;
       case 's':
         power_print_summary();
+        sensors_print_diag();
         break;
       case 'q':
         monitoring = false;
         sniffing = true;
+        sensors_sniff_reset();
         quiet_windows = 0;
         consecutive_activity = 0;
         Serial.println("Monitor mode: STOPPED");
@@ -115,23 +129,25 @@ void loop() {
   }
 }
 
-// Set desk load state and update green (ON) / red (OFF) LEDs.
+// Set desk load state and update visual feedback via the onboard RGB LED (active-low polarity):
+// - Green LED (LEDG LOW) = Simulated load active (50.0 W ON: monitor + desk lamp powered).
+// - Red LED (LEDR LOW)   = Simulated load cut due to inactivity (0.0 W OFF: energy-saving state).
 void set_load_power(bool on) {
   load_on = on;
   if (on) {
     power_load_on();
-    digitalWrite(LEDG, LOW);
-    digitalWrite(LEDR, HIGH);
-    digitalWrite(LEDB, HIGH);
+    digitalWrite(LEDG, LOW);   // Active-low: Green ON
+    digitalWrite(LEDR, HIGH);  // Red OFF
+    digitalWrite(LEDB, HIGH);  // Blue OFF
     digitalWrite(LED_BUILTIN, HIGH);
-    Serial.println("POWER: ON");
+    Serial.println("POWER: ON (Load: 50.0 W active)");
   } else {
     power_load_off();
-    digitalWrite(LEDG, HIGH);
-    digitalWrite(LEDR, LOW);
-    digitalWrite(LEDB, HIGH);
+    digitalWrite(LEDG, HIGH);  // Green OFF
+    digitalWrite(LEDR, LOW);   // Active-low: Red ON
+    digitalWrite(LEDB, HIGH);  // Blue OFF
     digitalWrite(LED_BUILTIN, LOW);
-    Serial.println("POWER: OFF");
+    Serial.println("POWER: OFF (Load: 0.0 W disconnected)");
   }
 }
 
@@ -216,6 +232,16 @@ void classify_single() {
 
 // Two-state monitor: 4 Hz sniffing when idle, 119 Hz window inference when motion is sensed.
 void step_monitor() {
+  unsigned long now_ms = millis();
+
+  // Always evaluate inactivity timeout, regardless of sniffing or active mode.
+  if (load_on && (now_ms - last_activity_ms > IDLE_TIMEOUT_MS)) {
+    set_load_power(false);
+  }
+
+  bool woke_up = false;
+  float wake_delta = 0.0f;
+
   if (sniffing) {
     float delta = sensors_read_single_delta();
     if (delta < WAKE_DELTA_G) {
@@ -223,15 +249,21 @@ void step_monitor() {
       return;
     }
 
-    Serial.print("[WAKE] Motion detected (delta=");
-    Serial.print(delta, 4);
-    Serial.println(" g), capturing 119 Hz window...");
+    woke_up = true;
+    wake_delta = delta;
     sniffing = false;
     quiet_windows = 0;
   }
 
   if (!sensors_acquire_window(window)) {
     return;
+  }
+
+  // Print wake event after acquisition starts/completes to eliminate pre-capture serial latency.
+  if (woke_up) {
+    Serial.print("[WAKE] Motion detected (delta=");
+    Serial.print(wake_delta, 4);
+    Serial.println(" g), capturing 119 Hz window...");
   }
 
   float rms = features_window_rms(window);
@@ -260,7 +292,8 @@ void step_monitor() {
   }
 
   bool is_activity = (pred == 1 || pred == 2 || pred == 3);
-  unsigned long now_ms = millis();
+  // Refresh timestamp after ~1 s window capture so IDLE_TIMEOUT_MS starts at window completion.
+  now_ms = millis();
 
   if (is_activity) {
     consecutive_activity++;
@@ -289,8 +322,15 @@ void step_monitor() {
   Serial.print(" | LOAD: ");
   Serial.println(load_on ? "ON" : "OFF");
 
+  if (woke_up && !ran_inference) {
+    sensors_report_window_diag(window, wake_delta);
+  } else {
+    sensors_report_window_diag(window, 0.0f);
+  }
+
   if (!load_on && quiet_windows >= SNIFF_FALLBACK_WIN) {
     sniffing = true;
+    sensors_sniff_reset();
     Serial.println("[SNIFF] Quiet surface & load OFF -> returning to low-power sniffing (4 Hz)");
   } else {
     power_sleep(100);

@@ -25,7 +25,7 @@ from sklearn.model_selection import train_test_split
 from sklearn.metrics import accuracy_score, confusion_matrix
 from sklearn.linear_model import LogisticRegression
 import tensorflow as tf
-from tensorflow.keras import layers, models
+from tensorflow.keras import layers, models, regularizers
 
 CLASSES = ["idle", "typing", "writing", "handling", "incidental"]
 CLASS_TO_IDX = {name: i for i, name in enumerate(CLASSES)}
@@ -42,30 +42,31 @@ CLOCK_FREQ_HZ = 64e6   # 64 MHz
 # ── Feature Extraction (Identical to features.cpp) ──
 
 def channel_stats(x):
-    """Compute 8 summary statistics for a 1D array."""
+    """Compute 8 tilt-invariant statistics on a DC-removed 1D array."""
     n = len(x)
     mean_val = np.mean(x)
-    var_val = max(0.0, np.mean(x**2) - mean_val**2)
-    std_val = np.sqrt(var_val)
-    rms_val = np.sqrt(np.mean(x**2))
-    min_val = np.min(x)
-    max_val = np.max(x)
-    range_val = max_val - min_val
-    mean_abs = np.mean(np.abs(x))
-
     centered = x - mean_val
+    var_val = np.mean(centered**2)
+    std_val = np.sqrt(var_val)
+    rms_val = std_val
+    min_val = np.min(centered)
+    max_val = np.max(centered)
+    range_val = max_val - min_val
+    mean_abs = np.mean(np.abs(centered))
+
     zc = np.sum((centered[:-1] >= 0) != (centered[1:] >= 0))
     zcr = zc / n
 
-    return [mean_val, std_val, rms_val, min_val, max_val, range_val, mean_abs, zcr]
+    return [0.0, std_val, rms_val, min_val, max_val, range_val, mean_abs, zcr]
 
 
 def extract_features(window):
-    """Extract 33 features from a 119x3 window matching features.cpp."""
+    """Extract 33 tilt-invariant features from a 119x3 window matching features.cpp."""
     ax = window[:, 0]
     ay = window[:, 1]
     az = window[:, 2]
     mag = np.sqrt(ax**2 + ay**2 + az**2)
+    mag_ac = mag - np.mean(mag)
 
     feats = []
     feats.extend(channel_stats(ax))
@@ -74,12 +75,12 @@ def extract_features(window):
     feats.extend(channel_stats(mag))
 
     sub_n = 12
-    n_subs = int(np.ceil(len(mag) / sub_n))
+    n_subs = int(np.ceil(len(mag_ac) / sub_n))
     sub_rms = []
     for s in range(n_subs):
         start = s * sub_n
-        end = min(start + sub_n, len(mag))
-        sub_rms.append(np.sqrt(np.mean(mag[start:end]**2)))
+        end = min(start + sub_n, len(mag_ac))
+        sub_rms.append(np.sqrt(np.mean(mag_ac[start:end]**2)))
 
     burstiness = np.std(sub_rms, ddof=0)
     feats.append(burstiness)
@@ -87,7 +88,7 @@ def extract_features(window):
     return np.array(feats, dtype=np.float32)
 
 
-def load_dataset(dataset_dir="dataset"):
+def load_dataset(dataset_dir="dataset_levico"):
     """Load CSV files for all 5 classes and segment into 119-sample windows."""
     if not os.path.isdir(dataset_dir):
         raise FileNotFoundError(
@@ -268,9 +269,9 @@ def export_model_h(model, norm_mean, norm_std, filepath):
 
 def main():
     parser = argparse.ArgumentParser(description="Train & Benchmark SmartDeskPower Models")
-    parser.add_argument("--data-dir", default="dataset")
+    parser.add_argument("--data-dir", default="dataset_levico")
     parser.add_argument("--out-header", default="SmartDeskPower_Pedrini_Bellini/model.h")
-    parser.add_argument("--epochs", type=int, default=50)
+    parser.add_argument("--epochs", type=int, default=100)
     args = parser.parse_args()
 
     np.random.seed(42)
@@ -300,22 +301,23 @@ def main():
     X_train_mlp = (X_train_raw - norm_mean) / norm_std
     X_test_mlp  = (X_test_raw - norm_mean) / norm_std
 
-    # Raw window normalization for 1D-CNN (mean=0, std=1 per channel from train set)
-    raw_mean = np.mean(X_train_raw_win, axis=(0, 1), keepdims=True)
-    raw_std  = np.std(X_train_raw_win, axis=(0, 1), keepdims=True)
+    # Per-window DC removal + training-set scaling for tilt-invariant 1D-CNN
+    X_train_win_ac = X_train_raw_win - np.mean(X_train_raw_win, axis=1, keepdims=True)
+    X_test_win_ac  = X_test_raw_win - np.mean(X_test_raw_win, axis=1, keepdims=True)
+    raw_std = np.std(X_train_win_ac, axis=(0, 1), keepdims=True)
     raw_std[raw_std < 1e-8] = 1.0
 
-    X_train_cnn = (X_train_raw_win - raw_mean) / raw_std
-    X_test_cnn  = (X_test_raw_win - raw_mean) / raw_std
+    X_train_cnn = X_train_win_ac / raw_std
+    X_test_cnn  = X_test_win_ac / raw_std
 
     incidental_idx = CLASS_TO_IDX["incidental"]
     incidental_mask = (y_test == incidental_idx)
 
     print(f"\nDataset: {len(X_raw)} windows | Train: {len(idx_train)}, Test: {len(idx_test)}")
 
-    # ── 1. Energy Threshold Baseline ──
-    rms_train = X_train_raw[:, 25]
-    rms_test  = X_test_raw[:, 25]
+    # ── 1. Energy Threshold Baseline (3D AC RMS matching features_window_rms) ──
+    rms_train = np.sqrt(X_train_raw[:, 1]**2 + X_train_raw[:, 9]**2 + X_train_raw[:, 17]**2)
+    rms_test  = np.sqrt(X_test_raw[:, 1]**2 + X_test_raw[:, 9]**2 + X_test_raw[:, 17]**2)
     is_active_train = np.isin(y_train, [1, 2, 3])
     is_active_test  = np.isin(y_test, [1, 2, 3])
 
@@ -364,13 +366,14 @@ def main():
     cnn_active = np.isin(cnn_preds, [1, 2, 3])
     cnn_incidental_false = np.mean(cnn_active[incidental_mask]) if np.sum(incidental_mask) > 0 else 0.0
 
-    # ── 4. Proposed Tiny MLP (33 Features -> 12 -> 6 -> 5) ──
+    # ── 4. Proposed Tiny MLP (33 Features -> 12 -> 6 -> 5, L2=0.002) ──
     print("Training Proposed Tiny MLP...")
+    reg = regularizers.l2(0.002)
     mlp_model = models.Sequential([
         layers.Input(shape=(N_FEATURES,)),
-        layers.Dense(12, activation='relu', name='dense_1'),
-        layers.Dense(6, activation='relu', name='dense_2'),
-        layers.Dense(len(CLASSES), activation='softmax', name='mlp_output')
+        layers.Dense(12, activation='relu', kernel_regularizer=reg, name='dense_1'),
+        layers.Dense(6, activation='relu', kernel_regularizer=reg, name='dense_2'),
+        layers.Dense(len(CLASSES), activation='softmax', kernel_regularizer=reg, name='mlp_output')
     ])
     mlp_model.compile(
         optimizer=tf.keras.optimizers.Adam(learning_rate=0.005),

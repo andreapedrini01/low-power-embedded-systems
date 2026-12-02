@@ -88,7 +88,7 @@ def main():
     parser = argparse.ArgumentParser(description="Serial CSV window recorder")
     parser.add_argument("--port", required=True, help="Serial port (/dev/cu.usbmodem...)")
     parser.add_argument("--baud", type=int, default=115200, help="Baud rate (default: 115200)")
-    parser.add_argument("--dir", default="dataset", help="Dataset directory")
+    parser.add_argument("--dir", default="dataset_levico", help="Dataset directory")
     parser.add_argument("--label", required=True,
                         choices=["idle", "typing", "writing", "handling", "incidental"],
                         help="Activity label")

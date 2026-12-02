@@ -10,7 +10,7 @@ void features_extract(const AccelWindow &w, float out[N_FEATURES]);
 // In-place Z-score normalization: (f - NORM_MEAN) / NORM_STD.
 void features_normalize(float f[N_FEATURES]);
 
-// Compute dynamic RMS (standard deviation of magnitude) for the noise gate.
+// Compute 3D AC RMS sqrt(var(ax) + var(ay) + var(az)) for the noise gate.
 float features_window_rms(const AccelWindow &w);
 
 #endif // FEATURES_H
